@@ -1,0 +1,663 @@
+\documentclass{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{graphicx}
+\usepackage{Sweave}
+\usepackage{booktabs}
+\usepackage{geometry}
+\usepackage[center]{titlesec}
+
+
+\geometry{margin=0.75in}
+\setlength{\emergencystretch}{5em}
+
+\begin{document}
+
+
+
+{\LARGE \textbf{Examining the Data}}
+
+<<echo=FALSE>>=
+suppressPackageStartupMessages({
+  library(MASS)
+  library(dplyr)
+  library(pROC)
+  library(glmnet)
+  library(ggplot2)
+  
+})
+
+data <- read.csv("stressEcho.csv")
+
+xnams <- c(
+  "age", "gender",
+  "hxofHT", "hxofDM", "hxofMI", "hxofCABG", "hxofPTCA",
+  "bhr", "pkhr", "basebp", "sbp", "basedp", "dp",
+  "baseEF", "dobEF",
+  "dose", "pctMphr",
+  "chestpain", "ecg", "restwma", "posSE"
+)
+
+df_class <- data %>%
+  dplyr::select(all_of(c("any.event", xnams))) %>%
+  mutate(
+    any.event = factor(any.event, levels = c(0, 1)),
+    gender = factor(gender),
+    ecg = factor(ecg)
+  ) %>%
+  na.omit()
+
+cat("Dataset dimensions:\n")
+print(dim(df_class))
+
+cat("\nOutcome distribution:\n")
+print(table(df_class$any.event))
+
+cat("\nOutcome proportions:\n")
+print(round(prop.table(table(df_class$any.event)), 4))
+@
+
+\section{LDA and QDA Analysis}
+
+{\LARGE \textbf{LDA and QDA}}
+
+<<echo=FALSE>>=
+#LDA & QDA 
+fmla <- reformulate(xnams, response = "any.event")
+
+lda.fit <- lda(fmla, data = df_class)
+round(lda.fit$prior, 3)
+round(lda.fit$means, 3)
+
+# Predictions
+lda.pred <- predict(lda.fit, df_class)
+summary(lda.pred$posterior[, 2])
+
+# Boxplot
+boxplot(lda.pred$posterior[, 2] ~ df_class$any.event,
+        main = "LDA-derived Probability of Cardiac Event")
+
+# Confusion matrix
+tbl <- table(df_class$any.event, lda.pred$posterior[, 2] > 0.5)
+cat("LDA Confusion Matrix:\n")
+print(tbl)
+
+# Performance metrics
+crrcls <- (tbl[1,1] + tbl[2,2])/sum(tbl)
+sens <- tbl[2,2]/(tbl[2,1] + tbl[2,2])
+spec <- tbl[1,1]/(tbl[1,1] + tbl[1,2])
+ppv <- tbl[2,2]/(tbl[1,2] + tbl[2,2])
+npv <- tbl[1,1]/(tbl[2,1] + tbl[1,1])
+
+# Misclassification error
+1 - crrcls
+
+Accuracy.lda <- c(crrcls, sens, spec, ppv, npv)
+dd <- data.frame(
+  Accuracy.lda,
+  row.names = c("Correct Classification", "Sensitivity", "Specificity",
+                "Positive Predictive Value", "Negative Predictive Value")
+)
+round(dd, 4)
+
+qda.fit <- qda(fmla, data = df_class)
+round(qda.fit$prior, 3)
+round(qda.fit$means, 3)
+
+# Predictions
+qda.pred <- predict(qda.fit, df_class)
+summary(qda.pred$posterior[, 2])
+
+# Boxplot
+boxplot(qda.pred$posterior[, 2] ~ df_class$any.event,
+        main = "QDA-derived Probability of Cardiac Event")
+
+# Confusion matrix
+tbl <- table(df_class$any.event, qda.pred$posterior[, 2] > 0.5)
+tbl
+
+# Performance metrics
+crrcls <- (tbl[1,1] + tbl[2,2])/sum(tbl)
+sens <- tbl[2,2]/(tbl[2,1] + tbl[2,2])
+spec <- tbl[1,1]/(tbl[1,1] + tbl[1,2])
+ppv <- tbl[2,2]/(tbl[1,2] + tbl[2,2])
+npv <- tbl[1,1]/(tbl[2,1] + tbl[1,1])
+
+# Misclassification error
+1 - crrcls
+
+dd$Accuracy.qda <- c(crrcls, sens, spec, ppv, npv)
+round(dd, 4)
+@
+
+{\LARGE \textbf{ROC Curves for LDA and QDA}}
+
+
+<<echo=FALSE>>=
+#  ROC Curves  #
+lda.roc <- roc(df_class$any.event, 
+               lda.pred$posterior[,2],
+               levels = c("0", "1"), direction = "<")
+qda.roc <- roc(df_class$any.event, 
+               qda.pred$posterior[,2],
+               levels = c("0", "1"), direction = "<")
+
+# AUC
+auc(lda.roc)
+auc(qda.roc)
+
+# Plot ROC curves
+par(mfrow = c(1,1))
+
+plot(lda.roc, col = "blue", lwd = 2,
+     legacy.axes = TRUE,
+     main = "ROC Curves: LDA vs. QDA")
+
+lines(qda.roc, col = "red", lwd = 2)
+
+legend("bottomright",
+       legend = c(
+         paste0("LDA (AUC = ", round(auc(lda.roc), 4), ")"),
+         paste0("QDA (AUC = ", round(auc(qda.roc), 4), ")")
+       ),
+       col = c("blue", "red"), lwd = 2, bty = "n")
+
+@
+
+
+{\LARGE \textbf{Fitting 10-fold CV for QDA/LDA}}
+
+
+
+<<echo=FALSE>>=
+# 10-fold CV  #
+
+set.seed(2024)
+
+nn <- nrow(df_class)
+K <- 10
+
+# Stratified folds
+foldid <- integer(nn)
+
+for (g in levels(df_class$any.event)) {
+  
+  idx <- which(df_class$any.event == g)
+  
+  foldid[idx] <- sample(rep(1:K, length.out = length(idx)))
+}
+
+table(foldid)
+table(foldid, df_class$any.event)
+
+# Store predicted probabilities
+lda.cv.probs <- numeric(nn)
+qda.cv.probs <- numeric(nn)
+
+# 10-fold cross-validation
+for (i in 1:K) {
+  
+  trn <- which(foldid != i)
+  tst <- which(foldid == i)
+  
+  # LDA
+  ldaTR.fit <- lda(fmla, data = df_class[trn, ])
+  
+  lda.cv.probs[tst] <- predict(
+    ldaTR.fit, df_class[tst, ]
+  )$posterior[,2]
+  
+  # QDA
+  qdaTR.fit <- qda(fmla, data = df_class[trn, ])
+  
+  qda.cv.probs[tst] <- predict(
+    qdaTR.fit, df_class[tst, ]
+  )$posterior[,2]
+}
+@
+
+
+
+{\LARGE \textbf{LDA Metrics}}
+
+
+<<echo=FALSE>>=
+#  LDA Evaluation  #
+
+summary(lda.cv.probs)
+
+# Confusion matrix
+lda.cv.tbl <- table(
+  df_class$any.event,
+  factor(lda.cv.probs > 0.5, levels = c(FALSE, TRUE))
+)
+
+lda.cv.tbl
+
+tbl <- lda.cv.tbl
+
+crrcls <- (tbl[1,1] + tbl[2,2])/sum(tbl)
+sens <- tbl[2,2]/(tbl[2,1] + tbl[2,2])
+spec <- tbl[1,1]/(tbl[1,1] + tbl[1,2])
+ppv <- tbl[2,2]/(tbl[1,2] + tbl[2,2])
+npv <- tbl[1,1]/(tbl[2,1] + tbl[1,1])
+
+Accuracy.lda.cv <- c(crrcls, 1-crrcls, sens, spec, ppv, npv)
+
+dd.cv <- data.frame(
+  Accuracy.lda.cv,
+  row.names = c("Correct Classification",
+                "Misclassification Error",
+                "Sensitivity",
+                "Specificity",
+                "Positive Predictive Value",
+                "Negative Predictive Value")
+)
+
+round(dd.cv, 4)
+@
+
+
+{\LARGE \textbf{QDA Metrics}}
+
+
+<<echo=FALSE>>=
+# _______________ QDA Evaluation _______________ #
+
+summary(qda.cv.probs)
+
+# Confusion matrix
+qda.cv.tbl <- table(
+  df_class$any.event,
+  factor(qda.cv.probs > 0.5, levels = c(FALSE, TRUE))
+)
+
+qda.cv.tbl
+
+tbl <- qda.cv.tbl
+
+crrcls <- (tbl[1,1] + tbl[2,2])/sum(tbl)
+sens <- tbl[2,2]/(tbl[2,1] + tbl[2,2])
+spec <- tbl[1,1]/(tbl[1,1] + tbl[1,2])
+ppv <- tbl[2,2]/(tbl[1,2] + tbl[2,2])
+npv <- tbl[1,1]/(tbl[2,1] + tbl[1,1])
+
+dd.cv$Accuracy.qda.cv <- c(crrcls, 1-crrcls,
+                           sens, spec, ppv, npv)
+
+round(dd.cv, 4)
+@
+
+
+{\LARGE \textbf{Cross-Validated LDA/QDA Curves}}
+
+
+<<echo=FALSE>>=
+#  Cross-validated ROC Curves  #
+
+lda.cv.roc <- roc(df_class$any.event,
+                  lda.cv.probs,
+                  levels = c("0", "1"),
+                  direction = "<")
+
+qda.cv.roc <- roc(df_class$any.event,
+                  qda.cv.probs,
+                  levels = c("0", "1"),
+                  direction = "<")
+
+# AUC
+auc(lda.cv.roc)
+auc(qda.cv.roc)
+
+# Plot ROC curves
+plot(lda.cv.roc, col = "blue", lwd = 2,
+     legacy.axes = TRUE,
+     main = "10-fold CV ROC Curves: LDA vs. QDA")
+
+lines(qda.cv.roc, col = "red", lwd = 2)
+
+legend("bottomright",
+       legend = c(
+         paste0("LDA (AUC = ",
+                round(auc(lda.cv.roc), 3), ")"),
+         paste0("QDA (AUC = ",
+                round(auc(qda.cv.roc), 3), ")")
+       ),
+       col = c("blue", "red"),
+       lwd = 2, bty = "n")
+
+# Add AUC to comparison table
+dd.cv["AUC", ] <- c(as.numeric(auc(lda.cv.roc)),
+                    as.numeric(auc(qda.cv.roc)))
+
+round(dd.cv, 4)
+@
+
+{\LARGE \textbf{Training vs 10-fold CV}}
+
+
+<<echo=FALSE>>=
+#  Training vs. 10-fold CV  #
+
+# Add training misclassification error
+dd["Misclassification Error", ] <-
+  1 - dd["Correct Classification", ]
+
+# Add training AUC
+dd["AUC", ] <- c(as.numeric(auc(lda.roc)),
+                 as.numeric(auc(qda.roc)))
+
+# Combine results
+final_comparison <- cbind(
+  dd[rownames(dd.cv), 1],
+  dd.cv[,1],
+  dd[rownames(dd.cv), 2],
+  dd.cv[,2]
+)
+
+rownames(final_comparison) <- rownames(dd.cv)
+
+colnames(final_comparison) <- c(
+  "LDA_Training",
+  "LDA_10FoldCV",
+  "QDA_Training",
+  "QDA_10FoldCV"
+)
+
+round(final_comparison, 4)
+@
+
+{\LARGE \textbf{LDA and QDA Probabilities}}
+
+
+<<echo=FALSE>>=
+#  LDA-derived Probability  #
+
+lda.pred <- predict(lda.fit, df_class)
+summary(lda.pred$posterior[,2])
+
+
+#  QDA-derived Probability  #
+
+qda.pred <- predict(qda.fit, df_class)
+summary(qda.pred$posterior[,2])
+@
+
+{\LARGE \textbf{LDA/QDA Probability Plots}}
+
+
+<<echo=FALSE>>=
+par(mfrow = c(1,2))
+boxplot(lda.pred$posterior[,2] ~ df_class$any.event,
+        main = "LDA-derived Probability",
+        xlab = "Cardiac Event Status",
+        ylab = "Predicted Probability",
+        names = c("No Event", "Event"),
+        col = c("blue", "red"),
+        ylim = c(0, 1))
+abline(h = 0.5, lty = 2)
+
+boxplot(qda.pred$posterior[,2] ~ df_class$any.event,
+        main = "QDA-derived Probability",
+        xlab = "Cardiac Event Status",
+        ylab = "Predicted Probability",
+        names = c("No Event", "Event"),
+        col = c("blue", "red"),
+        ylim = c(0, 1))
+abline(h = 0.5, lty = 2)
+@
+
+
+\pagebreak
+
+
+\section{Logistic Regression Analysis}
+
+
+{\LARGE \textbf{Logistic Regression}}
+
+
+<<echo=FALSE>>=
+suppressPackageStartupMessages({
+library(haven)
+library(dplyr)
+library(glmnet)
+library(boot)
+library(caret)
+library(broom)
+library(ggplot2)
+library(gtsummary)
+library(pROC)
+  
+})
+
+
+df <- read.csv("stressEcho.csv")
+
+gridd <- exp(seq(-5,5,0.5))
+lambda <- gridd
+
+selected_vars <- c(
+  "hxofHT", "hxofDM", "hxofMI", "hxofCABG", "hxofPTCA",
+  "age", "gender",
+  "dose", "bhr",
+  "pkhr", "basebp",
+  "sbp","basedp",
+  "dp", "pctMphr",
+  "baseEF",
+  "dobEF",
+  "chestpain",
+  "ecg",
+  "restwma",
+  "posSE"
+)
+
+
+
+df$any.event <- factor(df$any.event)
+
+df$hxofchestpain <- factor(df$chestpain)
+
+df$restwma <- factor(df$restwma)
+
+df$posSE <- factor(df$posSE)
+
+df$hxofHT <- factor(df$hxofHT)
+
+df$hxofDM <- factor(df$hxofDM)
+
+df$hxofCig <- factor(df$hxofCig)
+
+df$hxofMI <- factor(df$hxofMI)
+
+df$hxofPTCA <- factor(df$hxofPTCA)
+
+df$hxofCABG <- factor(df$hxofCABG)
+
+df$gender <- factor(df$gender)
+
+df$ecg <- relevel(factor(df$ecg), ref="normal")
+
+xs <- df[selected_vars] 
+
+x <- model.matrix(~ ., data = xs[, selected_vars])[, -1]
+
+x <- scale(x)
+
+ys <- df$any.event
+
+form <- as.formula(paste("any.event ~ ", paste(selected_vars, collapse = " + ")))
+
+log.fit <- glm(form, data = df, family = "binomial")
+
+pred.log <- predict(log.fit, xs, type = "response")
+pred.class <- ifelse(pred.log > 0.5, 1, 0)
+
+table(ys, pred.class)
+
+log.step <- step(log.fit)
+
+pred.step <- predict(log.fit, xs, type = "response")
+pred.class.step <- ifelse(pred.step > 0.1618956, 1, 0)
+
+log.tab <- table(ys, pred.class.step)
+
+coeff <- summary(log.step)$coefficients
+
+round(cbind(exp(coeff[-1,1:2]), coeff[-1,3:4]), 4)
+
+acc <- (log.tab[1,1] + log.tab[2,2]) / sum(log.tab)
+mis <- 1 - acc
+sens <- (log.tab[2,2] / sum(log.tab[2,]))
+spec <- (log.tab[1,1] / sum(log.tab[1,]))
+ppv <- (log.tab[2,2] / sum(log.tab[,2]))
+npv <- (log.tab[1,1] / sum(log.tab[,1]))
+
+boxplot(pred.step ~ df$any.event)
+
+roc_obj <- roc(df$any.event, pred.step)
+
+# Find the threshold maximizing sensitivity + specificity
+best_thresh <- coords(roc_obj, "best", ret = "threshold", best.method = "youden")
+print(best_thresh)
+
+
+
+set.seed(2024)
+trn.ctrl <- trainControl(method = "cv", number = 10, savePredictions = "final")
+
+cv.log <- train(form = any.event ~ hxofHT + hxofDM + hxofMI + bhr + pkhr + 
+                  basebp + basedp + dobEF + ecg + restwma + posSE, 
+                data = df, method = "glm", family = "binomial", trControl = trn.ctrl)
+
+cv.log
+
+log.tab2 <- table(cv.log$pred$obs, cv.log$pred$pred)
+
+acc2 <- (log.tab2[1,1] + log.tab2[2,2]) / sum(log.tab2)
+mis2 <- 1 - acc2
+sens2 <- (log.tab2[2,2] / sum(log.tab2[2,]))
+spec2 <- (log.tab2[1,1] / sum(log.tab2[1,]))
+ppv2 <- (log.tab2[2,2] / sum(log.tab2[,2]))
+npv2 <- (log.tab2[1,1] / sum(log.tab2[,1]))
+
+
+cv <- confusionMatrix(data = cv.log$pred$pred, reference = cv.log$pred$obs,
+                      mode = "everything")
+cv
+
+finModel <- cv.log$finalModel
+summary(finModel)
+
+finModel |> tbl_regression(exponentiate = TRUE) |> bold_p()
+
+
+## Forward selection
+
+nullMod <- glm(any.event~1, data = df, family = "binomial")
+
+fwdMod <- step(nullMod, scope = list(lower = nullMod, upper = log.fit),
+               direction = "forward")
+
+
+pred.stepf <- predict(fwdMod, xs, type = "response")
+pred.class.stepf <- ifelse(pred.stepf > 0.5, 1, 0)
+
+log.tab <- table(ys, pred.class.stepf)
+
+## Ridge / Lasso
+
+set.seed(2024)
+
+rdg.cv <- cv.glmnet(x, ys, type.measure = "mse", alpha = 0,
+                    family = "binomial", lambda = gridd, nfold = 10)
+
+lso.cv <- cv.glmnet(x, ys, type.measure = "mse", alpha = 1,
+                    family = "binomial", lambda = gridd, nfold = 10)
+
+par(mfrow=c(1,2))
+plot(rdg.cv, main = "Ridge")
+plot(lso.cv, main ="Lasso")
+
+cat("Optimal Ridge Lambda: ", rdg.cv$lambda.min, "\n")
+cat("Optimal Lasso Lambda: ", lso.cv$lambda.min, "\n")
+
+coef(rdg.cv, s = "lambda.min")
+coef(lso.cv, s = "lambda.min")
+
+rdg.TST <- predict(rdg.cv, s = rdg.cv$lambda.min, newx = x, type = "class")
+lso.TST <- predict(lso.cv, s = rdg.cv$lambda.min, newx = x, type = "class")
+
+
+table(ys, rdg.TST)
+table(ys, lso.TST)
+
+@
+
+\pagebreak
+
+\section{Random Forest Analysis}
+
+
+{\LARGE \textbf{Cross-Validated Random Forest}}
+
+
+<<echo=FALSE>>=
+suppressPackageStartupMessages({
+  library(caret)
+  library(randomForest)
+  library(pROC)
+
+})
+
+
+d <- read.csv("stressEcho.csv")
+d$ecg       <- factor(d$ecg, levels = c("normal","equivocal","MI"),
+                       labels = c("Negative","Equivocal","Ischemic"))
+d$gender    <- factor(d$gender, levels = c("female","male"))
+d$any.event <- factor(
+  d$any.event,
+  levels = c(1, 0),
+  labels = c("Event", "NoEvent")
+)
+xnams <- c(
+  "age", "gender",
+  "hxofHT", "hxofDM", "hxofMI", "hxofCABG", "hxofPTCA",
+  "bhr", "pkhr", "basebp", "sbp", "basedp", "dp",
+  "baseEF", "dobEF",
+  "dose", "pctMphr",
+  "chestpain", "ecg", "restwma", "posSE",
+  "any.event"
+)
+
+dat <- d[, xnams]
+
+set.seed(2024)
+ctrl  <- trainControl(method = "cv", number = 10, classProbs = TRUE,
+                       savePredictions = "final", summaryFunction = twoClassSummary)
+rf_cv <- train(any.event ~ ., data = dat, method = "rf", metric = "ROC", trControl = ctrl)
+
+# out-of-fold predictions at the chosen mtry
+best_mtry <- rf_cv$bestTune$mtry
+cvpred <- rf_cv$pred[rf_cv$pred$mtry == best_mtry, ]
+
+# Accuracy / Misclassification / Sensitivity / Specificity 
+cm <- confusionMatrix(cvpred$pred, cvpred$obs, positive = "Event")
+print(cm)
+metrics <- data.frame(Accuracy = cm$overall["Accuracy"],
+                       Misclassification = 1 - cm$overall["Accuracy"],
+                       Sensitivity = cm$byClass["Sensitivity"],
+                       Specificity = cm$byClass["Specificity"])
+cat("\nRandom Forest 10-Fold Cross-Validation Metrics:\n")
+print(round(metrics, 4))
+
+# ROC/AUC plot
+roc_obj <- roc(ifelse(cvpred$obs == "Event", 1, 0), cvpred$Event, quiet = TRUE)
+plot(roc_obj, main = sprintf("Random Forest ROC — 10-fold CV\nAUC = %.3f", auc(roc_obj)))
+
+# Variable importance of final model
+plot(varImp(rf_cv), main = "Random Forest Variable Importance (final model)")
+@
+
+
+\end{document}
